@@ -16,6 +16,7 @@
  *
  * CPU, sample clock and LO all come from the one crystal, so cycle counts are exact sample time. */
 #pragma once
+#define FS_NO_RF_SWITCH 1 /* local Unit C6L build: fixed 2.4 GHz antenna, no XIAO antenna switch */
 #include <inttypes.h>
 #include <string.h>
 #include "sdkconfig.h"
@@ -72,8 +73,10 @@ int FS_WRAP(int a, int b, int c, int d, int e, int f) {
 static void fs_guard(void) { fs_boot_done = true; }
 #endif
 
-#if CONFIG_IDF_TARGET_ESP32C6
-/* Seeed XIAO ESP32-C6: GPIO3 low powers the RF switch, GPIO14 low selects the board antenna, high the U.FL port. */
+#if CONFIG_IDF_TARGET_ESP32C6 && !defined(FS_NO_RF_SWITCH)
+/* Seeed XIAO ESP32-C6: GPIO3 low powers the RF switch, GPIO14 low selects the board antenna, high the U.FL port.
+ * Boards with a fixed antenna (e.g. M5Stack Unit C6L, where GPIO3 is the IO-expander INT line and the
+ * 2.4 GHz RP-SMA antenna is hard-wired) build with -DFS_NO_RF_SWITCH and report has_rf_switch=0. */
 #define FS_SWITCH 1
 static void fs_antenna(unsigned mode) {
     gpio_config_t g = {.pin_bit_mask = 1ull << 3 | 1ull << 14, .mode = mode == 2 ? GPIO_MODE_DISABLE : GPIO_MODE_OUTPUT};
@@ -83,6 +86,7 @@ static void fs_antenna(unsigned mode) {
 }
 #else
 #define FS_SWITCH 0
+static void fs_antenna(unsigned mode) { (void)mode; } /* fixed antenna: nothing to switch */
 #endif
 
 /* ---- die temperature ---- */
@@ -414,6 +418,8 @@ static bool fs_command(const char *line) {
     } else if (sscanf(line, "QUIET %u", &f[0]) == 1 && f[0] < 3) {
         fs_quiet = f[0];
         snprintf(t, sizeof t, "OK QUIET %u\n", f[0]);
+#endif
+#if FS_SWITCH
     } else if (sscanf(line, "ANT %u", &f[0]) == 1 && f[0] < 3) {
         fs_antenna(f[0]);
         snprintf(t, sizeof t, "OK ANT %u\n", f[0]);
