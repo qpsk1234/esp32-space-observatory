@@ -180,7 +180,9 @@ CAL_AGE, CAL_WARM, CAL_TUNINGS, CAL_RETRY, CAL_SIGMA, CAL_MAX, CAL_STEP = 6 * 36
 class Receiver:
     """emit(record): called for every result. stop: threading.Event"""
     def __init__(s, cfg, emit, orders=None, stop=None):
-        s.region, s.mhz = cfg["REGION"], cfg["SAT_FREQ_MHZ"]; s.lo = math.floor(s.mhz + 4.5); s.cfg, s.emit, s.orders, s.stop = cfg, emit, orders or Orders(s.region, s.mhz), stop or threading.Event(); s.dir = pathlib.Path(cfg["DATA_DIR"]); s.dir.mkdir(mode=0o700, parents=True, exist_ok=True); s.k, s.looks = 0, 1; s.homes, s.named, s.padded = [], {}, {}
+        s.region, s.mhz = cfg["REGION"], cfg["SAT_FREQ_MHZ"]
+        s.freqs = [float(x) for x in str(cfg.get("SAT_FREQS_MHZ", "")).split(",") if x.strip()] or [s.mhz]
+        s.lo = math.floor(s.mhz + 4.5); s.cfg, s.emit, s.orders, s.stop = cfg, emit, orders or Orders(s.region, s.mhz), stop or threading.Event(); s.dir = pathlib.Path(cfg["DATA_DIR"]); s.dir.mkdir(mode=0o700, parents=True, exist_ok=True); s.k, s.round_no, s.looks = 0, 0, 1; s.homes, s.named, s.padded = [], {}, {}      # k counts dwells (one per frequency), round_no counts rounds: rotation must key on the latter, or the start frequency never moves
         f = s.dir / "clock.json"; s.ppm, s.clock = None, "not measured"; s.source, s.cal_t, s.cal_temp, s.cal_mib = "uncalibrated", None, None, None; s.towers, s.asked, s.turn = [], -math.inf, 0
         if cfg["CLOCK_PPM"] != "": s.ppm, s.clock, s.source = float(cfg["CLOCK_PPM"]), "set by CLOCK_PPM", "manual"
         elif f.exists():
@@ -200,7 +202,8 @@ class Receiver:
     def suit(s, chip):
         """what this chip can tune to: the cell frequencies, and the satellite frequency or a clear message"""
         a, z = bands.reach(chip); s.search = [f for f in SEARCH[s.region] if a <= f <= z]
-        if not a <= s.lo <= z: raise ValueError("SAT_FREQ_MHZ %.10g cannot be received with the %s, only %.1f to %.1f" % (s.mhz, chip, a - 4.5, z - 4.5))
+        for f in s.freqs:
+            if not a <= math.floor(f + 4.5) <= z: raise ValueError("SAT_FREQ_MHZ %.10g cannot be received with the %s, only %.1f to %.1f" % (f, chip, a - 4.5, z - 4.5))
 
     def record(s, name, frames, lo, bw=14, gain=75):
         s.b.antenna(s.cfg["ANTENNA"])
@@ -241,7 +244,7 @@ class Receiver:
 
     def clocks(s, cells, sigma=0.0):
         """those that can serve as a clock: LTE cells with a MIB and a believable error. Not on the satellite frequency: there it may be a satellite, and its Doppler would be taken for an error of the crystal"""
-        return [c for c in cells if c["tier"] == "MIB" and c["mib_sigma"] >= sigma and abs(c["clock_ppm"]) <= CAL_MAX and abs(c["fc_mhz"] - s.mhz) > 2.5 and not (s.region == "AU" and 2620 <= c["fc_mhz"] <= 2630)]
+        return [c for c in cells if c["tier"] == "MIB" and c["mib_sigma"] >= sigma and abs(c["clock_ppm"]) <= CAL_MAX and all(abs(c["fc_mhz"] - f) > 2.5 for f in s.freqs) and not (s.region == "AU" and 2620 <= c["fc_mhz"] <= 2630)]
 
     def measured(s, ppm, sigma):
         """a tower gave this value or confirmed it. Also kept for the next start"""
@@ -261,12 +264,15 @@ class Receiver:
         """is it time to look for a tower again? Not while the normal looks find one"""
         return s.source != "manual" and time.monotonic() - s.asked >= CAL_RETRY and (s.source == "uncalibrated" or time.time() - s.cal_t > CAL_AGE or s.cal_temp is not None and abs(s.vital["die_temp_c"] - s.cal_temp) >= CAL_WARM)
 
-    def satellites(s):
-        s.health("receiving", "%s MHz satellites" % s.orders.sat, **s.vital); p, t0 = s.record("sat.bin", BLIND, s.lo); mode, hits = "blind", None; first = None; env = {}; look = lambda **e: tool("c6_live_det", p, "%.3f" % s.ppm, s.orders.sat, **e)
+    def satellites(s, mhz=None):
+        mhz = s.mhz if mhz is None else mhz; lo = math.floor(mhz + 4.5)
+        s.health("receiving", "%s MHz satellites" % ("%.10g" % mhz), **s.vital); p, t0 = s.record("sat.bin", BLIND, lo); mode, hits = "blind", None; first = None; env = {}; look = lambda **e: tool("c6_live_det", p, "%.3f" % s.ppm, "%.10g" % mhz, **e)
         with open(p, "ab") as f:
-            try: first = look(); plan = sched_sib1.plan(p, first, s.ppm, mhz=s.mhz)
+            try: first = look(); plan = sched_sib1.plan(p, first, s.ppm, mhz=mhz)
             except ValueError: plan = None
-            if plan: _, cell, timing, n = plan; s.b.burst(f, LOCKED, timing); f.flush(); w, _, m = sched_sib1.verify_hits(cell, s.ppm, sched_sib1.read_cycles(p)[n:]); mode, hits, env = "locked 40 ms", [w, m], dict(SIB_MIN="8.0")
+            if first and any(c.get("sib1_hex") for c in first.get("cells", ())):
+                mode = "blind, SIB1 already read"   # this carrier is done; move to the next frequency
+            elif plan: _, cell, timing, n = plan; s.b.burst(f, LOCKED, timing); f.flush(); w, _, m = sched_sib1.verify_hits(cell, s.ppm, sched_sib1.read_cycles(p)[n:]); mode, hits, env = "locked 40 ms", [w, m], dict(SIB_MIN="8.0")
             else: s.b.burst(f, FRAMES - BLIND)
         try: D = look(**env)
         except ValueError as e: log(e); D = dict(cells=[], span_s=None)
@@ -275,11 +281,11 @@ class Receiver:
             if c["pci"] not in by: D["cells"].append(c)
             elif c["sib1_hex"] and not by[c["pci"]]["sib1_hex"]: by[c["pci"]].update({k: c[k] for k in ("sib1_hex", "dci_1a_confirmed", "sib2_hex", "sib3_hex")})
         s.k += 1; s.emit(dict(type="sat_dwell", ts_utc=utc(t0), dwell=s.k, mode=mode, locked_hits=hits, cells=len(D["cells"]), span_s=D["span_s"]))
-        for c in D["cells"]: s.emit(dict(type="sat_detection", ts_utc=utc(c["utc_of_frame"]), doppler_utc=utc(c["utc_of_doppler"]), clock_ppm=s.ppm, clock=s.clock, **s.cal(), dwell=s.k, fc_mhz=s.mhz, **{k: c[k] for k in ("pci", "mib_sigma", "pbch", "sss_sigma", "crs_z", "doppler_hz", "drift_hz_s", "delay_us", "frame_number", "rb", "ports")}, sib1=block(c, "sib1"), sib2=block(c, "sib2"), sib3=block(c, "sib3")))
+        for c in D["cells"]: s.emit(dict(type="sat_detection", ts_utc=utc(c["utc_of_frame"]), doppler_utc=utc(c["utc_of_doppler"]), clock_ppm=s.ppm, clock=s.clock, **s.cal(), dwell=s.k, fc_mhz=mhz, **{k: c[k] for k in ("pci", "mib_sigma", "pbch", "sss_sigma", "crs_z", "doppler_hz", "drift_hz_s", "delay_us", "frame_number", "rb", "ports")}, sib1=block(c, "sib1"), sib2=block(c, "sib2"), sib3=block(c, "sib3")))
         log("satellites:", mode, hits or "", [(c["pci"], c["mib_sigma"], bool(c["sib1_hex"])) for c in D["cells"]])
 
     def survey(s):
-        warm = lambda: s.stop.is_set() or s.orders.paused or s.b.temp() >= s.hot - 1; slow = [k for k in bands.heard_by(s.b.chip, s.region) if k != "2400-2484"]; pin = s.orders.now(); todo = ["2400-2484"] + slow[s.k % 2::2]
+        warm = lambda: s.stop.is_set() or s.orders.paused or s.b.temp() >= s.hot - 1; slow = [k for k in bands.heard_by(s.b.chip, s.region) if k != "2400-2484"]; pin = s.orders.now(); todo = ["2400-2484"] + slow[s.round_no % 2::2]
         if pin == s.orders.sat: return
         if pin in bands.BANDS: todo = [pin] + [k for k in todo if k != pin][:2]
         for key in todo:
@@ -289,7 +295,7 @@ class Receiver:
             except bands.AuditError as e: raise Audit(str(e)) from None
             s.emit(dict(ts_utc=utc(t), **m)); s.b.audit()
         if warm(): return
-        home = s.homes and s.k % 2; s.looks += not home; lo = s.homes[s.k // 2 % len(s.homes)] if home else s.search[s.looks % len(s.search)]; s.health("receiving", "LTE and 5G cells near %d MHz" % lo, **s.vital); p, t = s.record("scan.bin", 170, lo)
+        home = s.homes and s.round_no % 2; s.looks += not home; lo = s.homes[s.round_no // 2 % len(s.homes)] if home else s.search[s.looks % len(s.search)]; s.health("receiving", "LTE and 5G cells near %d MHz" % lo, **s.vital); p, t = s.record("scan.bin", 170, lo)
         L = tool("c6_band_det", "lte", p, lo, "%.3f" % s.ppm)["cells"]; N = tool("nr_sync", p, lo, "%.3f" % s.ppm, 30 if lo > SCS30[s.region] else 15)["cells"]
         for c in L: s.emit(dict(type="cell", tech="LTE", ts_utc=utc(t), band=band_name(c["fc_mhz"], s.region), **c))
         for c in N: s.emit(dict(type="cell", tech="5G NR", ts_utc=utc(t), band=band_name(c["fc_mhz"], s.region), **c))
@@ -306,7 +312,7 @@ class Receiver:
                 if o["valid_sib1"]: s.named[c["fc_mhz"], c["pci"]] = time.time(); s.emit(dict(type="cell_sib1", ts_utc=utc(t), **{k: c[k] for k in ("fc_mhz", "pci", "plmns", "tac", "cell_id_hex", "enb_id", "raw_hex")}))
         log("cells near", lo, [(c["fc_mhz"], c["pci"], c["tier"]) for c in L + N]); s.b.audit()
         if warm(): return
-        ch, lo = BLE[s.k % 3]; s.health("receiving", "Bluetooth LE channel %d" % ch, **s.vital); p, t = s.record("scan.bin", 80, lo, gain=55); D = tool("c6_band_det", "ble", p, lo, ch); s.emit(dict(type="ble", ts_utc=utc(t), **{k: D[k] for k in ("channel", "listen_ms", "sync", "crc_ok", "types", "companies", "services")}))
+        ch, lo = BLE[s.round_no % 3]; s.health("receiving", "Bluetooth LE channel %d" % ch, **s.vital); p, t = s.record("scan.bin", 80, lo, gain=55); D = tool("c6_band_det", "ble", p, lo, ch); s.emit(dict(type="ble", ts_utc=utc(t), **{k: D[k] for k in ("channel", "listen_ms", "sync", "crc_ok", "types", "companies", "services")}))
 
     def run(s, rounds=None):
         """until stop is set, or for a number of rounds (then errors are not hidden)"""
@@ -319,7 +325,10 @@ class Receiver:
                     s.vital = dict(die_temp_c=s.b.temp(), tx_audit=s.b.audit(), **s.hardware)
                     if s.vital["die_temp_c"] >= s.hot: s.health("cooling", "paused to cool down (resumes below %g °C)" % s.hot, max_die_c=s.hot, **s.vital); s.stop.wait(35); continue
                     if s.ppm is None or s.due(): s.calibrate(); continue
-                    s.satellites(); s.survey(); s.health("idle", die_temp_c=s.b.temp(), tx_audit=s.b.audit()); s.stop.wait(1 if rounds else 3)
+                    n = s.round_no % len(s.freqs)
+                    for mhz in s.freqs[n:] + s.freqs[:n]: s.satellites(mhz)
+                    s.round_no += 1
+                    s.survey(); s.health("idle", die_temp_c=s.b.temp(), tx_audit=s.b.audit()); s.stop.wait(1 if rounds else 3)
                 except Audit as e: s.health("stopped", "transmit audit failed: %s" % e); log("STOP:", e); raise SystemExit(7)
                 except (ImportError, OSError, TimeoutError, RuntimeError, ValueError, subprocess.TimeoutExpired) as e:      # serial errors are OSError; ImportError: no pyserial
                     if rounds is not None: raise

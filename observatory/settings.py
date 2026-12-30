@@ -7,6 +7,7 @@ DEFAULTS = dict(
     SERIAL_PORT="/dev/ttyACM0", ANTENNA=1,   # ANTENNA: 1 external connector, 0 ceramic antenna on the board; only for boards with an antenna switch
     REGION="US",                             # US, EU (ITU Region 1), APAC (ITU Region 3) or AU (Australia): which cellular bands are looked at
     SAT_FREQ_MHZ=1992.5,                     # where Direct to Cell satellites are listened for: 1992.5 MHz in the US, 1807.6 in the UK, other countries in docs/REGIONS.md
+    SAT_FREQS_MHZ="",                        # local: several satellite frequencies, comma separated, visited in turn each round (Japan: 2112.5,2132.5,2167.5). Empty = SAT_FREQ_MHZ only
     CLOCK_PPM="", MAX_DIE_C="",              # CLOCK_PPM: crystal error of the board; empty = measure it on an LTE tower. MAX_DIE_C: pause at this chip temperature; empty = 65 for the C6, 68 for the S3
     HTTP_HOST="127.0.0.1", HTTP_PORT=8080, DATA_DIR="data",
     ALLOW_WEB_ORIGIN="",                     # one web page, for example https://listentospace.com, that may read this station in your browser, the place of the antenna included. Empty = none. It can never give orders
@@ -37,6 +38,8 @@ def load(environ=os.environ, root=ROOT):
     unknown = set(given) - set(DEFAULTS)
     if unknown: raise SystemExit("unknown setting: " + ", ".join(sorted(unknown)))
     given.update({k: environ[k] for k in DEFAULTS if k in environ}); given.update({k: environ[n] for n, k in NAMES.items() if n in environ})
+    if isinstance(given.get("SAT_FREQ_MHZ"), str) and "," in given["SAT_FREQ_MHZ"]:
+        given.setdefault("SAT_FREQS_MHZ", given.pop("SAT_FREQ_MHZ"))   # a list written into the single-frequency setting
     for k, v in given.items():
         d = DEFAULTS[k]
         if not isinstance(d, str):
@@ -63,5 +66,10 @@ def load(environ=os.environ, root=ROOT):
     s["REGION"] = s["REGION"].upper() or "US"
     if s["REGION"] not in REGIONS: raise SystemExit("REGION is US, EU, APAC or AU. If another program uses that name in your environment, set OBSERVATORY_REGION")
     if not 1777 <= s["SAT_FREQ_MHZ"] <= 2924: raise SystemExit("SAT_FREQ_MHZ is a number from 1777 to 2924")      # the ESP32-C6; receiver.py checks what the connected chip can do
+    if s["SAT_FREQS_MHZ"].strip():
+        try: freqs = [float(x) for x in s["SAT_FREQS_MHZ"].split(",") if x.strip()]
+        except ValueError: raise SystemExit("SAT_FREQS_MHZ is comma separated numbers, for example 2112.5,2132.5,2167.5") from None
+        if not freqs or any(not math.isfinite(x) or not 1777 <= x <= 2924 for x in freqs): raise SystemExit("SAT_FREQS_MHZ numbers are from 1777 to 2924")
+        s["SAT_FREQ_MHZ"] = freqs[0]
     if s["ALLOW_WEB_ORIGIN"] and not re.fullmatch(r"https://[a-z0-9-]+(\.[a-z0-9-]+)*(:[0-9]{1,5})?|http://localhost(:[0-9]{1,5})?", s["ALLOW_WEB_ORIGIN"]): raise SystemExit("ALLOW_WEB_ORIGIN is one address like https://listentospace.com, in small letters, without a path. http only for localhost, no *")
     s["DATA_DIR"] = str((root / s["DATA_DIR"]).resolve()); return s
