@@ -2,14 +2,14 @@
 Copyright (C) 2026 Keven Crick. SPDX-License-Identifier: GPL-3.0-only"""
 import os
 for k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"): os.environ.setdefault(k, "1")
-import ctypes, struct, functools, numpy as np
+import ctypes, struct, functools, sys, numpy as np
 from tables38212 import RELIABILITY, INTERLEAVER, SUBBLOCK
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
 class _Lib:
     """the list decoder, loaded when it is first needed (build: make -C decoders)"""
-    def __getattr__(s, name): s.__dict__["lib"] = lib = ctypes.CDLL(HERE + "/polar_scl.so"); s.__dict__[name] = f = getattr(lib, name); return f
+    def __getattr__(s, name): s.__dict__["lib"] = lib = ctypes.CDLL(HERE + ("/polar_scl.dll" if sys.platform == "win32" else "/polar_scl.so")); s.__dict__[name] = f = getattr(lib, name); return f
 
 
 _C = _Lib()

@@ -11,6 +11,7 @@ import re
 import secrets
 import ssl
 import stat
+import sys
 import statistics
 import threading
 import time
@@ -47,17 +48,25 @@ def reason(e):
     return str(e)  # the messages of this file, and that there is no home directory
 
 
+def _private(info, kind):
+    """Owner-only check; Windows has no getuid and reports mode 0o777, so only the type is checked there
+    (the credential lives under the user profile, whose ACLs are the protection)."""
+    if not kind(info.st_mode): return False
+    if sys.platform == 'win32': return True
+    return info.st_uid == os.getuid() and not info.st_mode & 0o077
+
+
 def credential(path):
     """An externally provisioned credential; don't follow symlinks or read shared files."""
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    fd = os.open(path, os.O_RDONLY | getattr(os, 'O_BINARY', 0) | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
     with os.fdopen(fd, 'rb') as f:
         info = os.fstat(f.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        if not _private(info, stat.S_ISREG):
             raise ValueError('unsafe credential permissions')
         raw = f.read(66)
-    if not re.fullmatch(rb'[0-9a-f]{64}\n?', raw):
+    if not re.fullmatch(rb'[0-9a-f]{64}\r?\n?', raw):
         raise ValueError('invalid credential format')
-    return raw.rstrip(b'\n').decode('ascii')
+    return raw.rstrip(b'\r\n').decode('ascii')
 
 
 def submit(body, bearer, path=REPORT):
@@ -76,13 +85,14 @@ def submit(body, bearer, path=REPORT):
 
 
 def _create_private(path, value):
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, 'w') as out:
-        out.write(value + '\n'); out.flush(); os.fsync(out.fileno())
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_BINARY', 0) | getattr(os, 'O_NOFOLLOW', 0), 0o600)
+    with os.fdopen(fd, 'wb') as out:   # binary: text mode would write CRLF on Windows
+        out.write(value.encode('ascii') + b'\n'); out.flush(); os.fsync(out.fileno())
 
 
 def _tighten(d):
     """Our own folder, but open to others (made by hand, or copied): 0700. Changes the opened folder and follows no link. What it cannot mend, auto_directory refuses."""
+    if sys.platform == 'win32': return   # no O_DIRECTORY/fchmod/mode bits; profile ACLs apply
     try:
         fd = os.open(d, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except OSError:
@@ -103,7 +113,7 @@ def auto_directory(*, create=True):
         d.mkdir(mode=0o700, parents=True, exist_ok=True)
         _tighten(d)
     info = d.lstat()
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+    if not _private(info, stat.S_ISDIR):
         raise ValueError('station credential directory must be private (mode 0700)')
     return d
 
@@ -161,15 +171,16 @@ def renew_enrollment(d):
 
 def _overwrite_key(path, previous, replacement):
     # Open only the existing inode: never restore an unlinked opt-in pathname.
-    fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
+    fd = os.open(path, os.O_RDWR | getattr(os, 'O_BINARY', 0) | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
     try:
         st = os.fstat(fd)
-        if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077
+        if (not _private(st, stat.S_ISREG)
                 or not os.path.samestat(st, path.lstat())
-                or os.read(fd, 66) not in (previous.encode('ascii'), (previous + '\n').encode('ascii'))):
+                or os.read(fd, 66).rstrip(b'\r\n') != previous.encode('ascii')):
             raise ValueError('station credential changed')
         data = (replacement + '\n').encode('ascii')
-        if os.pwrite(fd, data, 0) != len(data):
+        os.lseek(fd, 0, os.SEEK_SET)   # os.pwrite does not exist on Windows
+        if os.write(fd, data) != len(data):
             raise OSError('short credential write')
         os.ftruncate(fd, len(data)); os.fsync(fd)
     finally:

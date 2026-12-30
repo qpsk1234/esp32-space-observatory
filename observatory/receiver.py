@@ -148,8 +148,11 @@ class Board:
                 del s.buf[:i]
 
 
+EXE = ".exe" if sys.platform == "win32" else ""   # Windows build of the decoders (MinGW); plain names elsewhere
+
+
 def tool(name, *a, timeout=180, **env):
-    r = subprocess.run([str(DEC / name), *map(str, a)], capture_output=True, text=True, timeout=timeout, env={**os.environ, **env})
+    r = subprocess.run([str(DEC / (name + EXE)), *map(str, a)], capture_output=True, text=True, timeout=timeout, env={**os.environ, **env})
     if r.returncode: raise ValueError(name + ": " + r.stderr.strip()[-200:])
     return json.loads(r.stdout)
 
@@ -185,7 +188,7 @@ class Receiver:
                 q = json.loads(f.read_text()); v = float(q["ppm"])
                 if abs(v) <= CAL_MAX: s.ppm, s.clock = v, "measured " + str(q.get("measured_utc", ""))[:10]; s.source, s.cal_t, s.cal_temp, s.cal_mib = "cached-4g", epoch(q.get("measured_utc")), finite(q.get("die_temp_c")), finite(q.get("mib_sigma"))
             except (OSError, ValueError, KeyError, TypeError): log("ignoring corrupt clock.json")
-        missing = [n for n in ("c6_live_det", "c6_band_det", "nr_sync", "tower_sib1") if not (DEC / n).exists()]
+        missing = [n for n in ("c6_live_det", "c6_band_det", "nr_sync", "tower_sib1") if not (DEC / (n + EXE)).exists()]
         if missing: raise SystemExit("decoders not built: run  make -C decoders")
 
     def cal(s):
